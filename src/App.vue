@@ -474,9 +474,7 @@
             :disabled="!newSignature.is_valid"
             >Add
           </v-btn>
-          <v-btn color="error" @click="modal.addSignature = false">
-            Cancel
-          </v-btn>
+          <v-btn color="error" @click="cancelSignature"> Cancel </v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -547,7 +545,12 @@
 
 <script>
 import { Buffer } from "buffer/";
-import { encode } from "cbor-x";
+import {
+  encodePayloadHex,
+  encodeRegistrationFromPayloadHex,
+  encodeRegistrationHex,
+} from "@/lib/registration-encoder";
+import { staleOrBadSignature } from "@/lib/witness-check";
 import TokenProjectFields from "@/components/TokenProjectFields.vue";
 import { v4 as uuidv4 } from "uuid";
 import TokenRoyaltyFields from "@/components/TokenRoyaltyFields.vue";
@@ -557,10 +560,12 @@ import {
   AuxiliaryData,
   BigNum,
   Ed25519KeyHash,
+  Ed25519Signature,
   GeneralTransactionMetadata,
   NativeScript,
   NativeScripts,
   PrivateKey,
+  PublicKey,
   ScriptAll,
   ScriptAny,
   ScriptNOfK,
@@ -634,7 +639,6 @@ export default {
         6: {},
       },
       encoded_data: null,
-      mapped_data: null,
     },
     targetNetwork: process.env.VUE_APP_CARDANO_NETWORK || "preprod",
     network: null,
@@ -811,21 +815,19 @@ export default {
         return;
       }
 
-      let existing_signature_found = false;
-      this.signature.witnesses.forEach((sig) => {
-        if (existing_signature_found) {
-          return;
-        }
-        if (sig[0] === pub_key) {
-          // sig = new_sig_value;
-          existing_signature_found = true;
-        }
-      });
-
-      if (!existing_signature_found) {
+      // A signature from a key that is already listed replaces it.
+      const existing = this.signature.witnesses.findIndex(
+        (sig) => sig[0] === pub_key
+      );
+      if (existing === -1) {
         this.signature.witnesses.push(new_sig_value);
+      } else {
+        this.signature.witnesses.splice(existing, 1, new_sig_value);
       }
 
+      this.cancelSignature();
+    },
+    cancelSignature: function () {
       this.newSignature = {
         is_valid: false,
         tmp: null,
@@ -914,19 +916,29 @@ export default {
       );
     },
     compilePayload: async function () {
-      const payloadMap = new Map();
-      payloadMap.set(0, 1);
-      payloadMap.set(1, this.registration.mapped_data);
-      const witnesses = cloneDeep(this.signature.witnesses);
-      const encoded_witnesses = witnesses.map((witness) => {
-        return witness.map((s) => Buffer.from(s, "hex"));
-      });
-      payloadMap.set(2, encoded_witnesses);
-
-      const cbor_encoded_payload = encode(payloadMap);
-      const final_payload = Buffer.from(cbor_encoded_payload)
-        .toString("hex")
-        .replaceAll("d90103", "");
+      let final_payload;
+      try {
+        // The data may have been edited after it was encoded and signed. The
+        // payload bytes checked here are the bytes the transaction carries.
+        const payload = encodePayloadHex(cloneDeep(this.registration.data));
+        const problem = staleOrBadSignature(
+          this.registration.encoded_data,
+          payload,
+          this.signature.witnesses,
+          { PublicKey, Ed25519Signature }
+        );
+        if (problem) {
+          this.doError(problem);
+          return;
+        }
+        final_payload = encodeRegistrationFromPayloadHex(
+          payload,
+          this.signature.witnesses
+        );
+      } catch (e) {
+        this.doError(this.encodingMessage(e));
+        return;
+      }
 
       const txBuilder = await this.prepareTransaction();
       const aux_data = AuxiliaryData.new();
@@ -994,34 +1006,12 @@ export default {
         console.error("Error building transaction?!", e);
       }
     },
-    jsToCbor: function (obj) {
-      const hex_regex = /^[0-9A-Fa-f]+$/g;
-      switch (typeof obj) {
-        case "object":
-          if (Array.isArray(obj)) {
-            for (let i = 0; i < obj.length; i++) {
-              obj[i] = this.jsToCbor(obj[i]);
-            }
-            return obj;
-          } else if (Buffer.isBuffer(obj)) {
-            return obj;
-          } else {
-            const cborMap = new Map();
-            for (const [key, value] of Object.entries(obj)) {
-              const intKey = parseInt(key);
-              cborMap.set(intKey, this.jsToCbor(value));
-            }
-            return cborMap;
-          }
-        default:
-          if (obj.match !== undefined) {
-            if (obj.match(hex_regex)) {
-              return Buffer.from(obj, "hex");
-            }
-            return obj;
-          }
-          return obj;
-      }
+    encodingMessage: function (e) {
+      // The metadata parser throws plain strings, the encoder an Error.
+      const message = (e && e.message) || String(e);
+      return `Could not encode the registration: ${message}${
+        e && e.detail ? ` (${e.detail})` : ""
+      }`;
     },
     encodeRegistration: function () {
       if (!Array.isArray(this.registration.data[1][2])) {
@@ -1030,13 +1020,23 @@ export default {
           128
         );
       }
-      const mapped_data = this.jsToCbor(cloneDeep(this.registration.data));
-      const encoded_data = encode(mapped_data);
-
-      this.registration.mapped_data = mapped_data;
-      this.registration.encoded_data = Buffer.from(encoded_data)
-        .toString("hex")
-        .replaceAll("d90103", "");
+      try {
+        const data = cloneDeep(this.registration.data);
+        // Anything Cardano's metadata parser would refuse is refused here,
+        // before anyone signs.
+        TransactionMetadatum.from_hex(encodeRegistrationHex(data, []));
+        const encoded = encodePayloadHex(data);
+        // Signatures made over earlier data do not apply to a new encoding.
+        if (encoded !== this.registration.encoded_data) {
+          this.signature.witnesses = [];
+        }
+        this.cancelSignature();
+        this.registration.encoded_data = encoded;
+      } catch (e) {
+        this.registration.encoded_data = null;
+        this.doError(this.encodingMessage(e));
+        return;
+      }
       this.modal.showEncoded = true;
     },
     load: function (load_registration) {
@@ -1050,6 +1050,7 @@ export default {
         }
       }
       this.registration = load_registration;
+      this.signature.witnesses = [];
       if (this.registration.policy === undefined) {
         this.registration.policy = {
           id: null,
@@ -1076,6 +1077,7 @@ export default {
       }
     },
     newRegistration: function () {
+      this.signature.witnesses = [];
       this.registration = {
         id: uuidv4(),
         published: false,
@@ -1096,7 +1098,6 @@ export default {
           6: {},
         },
         encoded_data: null,
-        mapped_data: null,
       };
     },
     saveRegistration: function () {
