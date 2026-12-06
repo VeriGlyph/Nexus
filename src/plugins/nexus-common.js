@@ -1,3 +1,10 @@
+import {
+  byteLength,
+  fitBytes,
+  joinWrapped,
+  wrapAtSpaces,
+} from "../lib/text-chunks.js";
+
 export default {
   // eslint-disable-next-line
 
@@ -43,8 +50,14 @@ export default {
             "}(\\s|$)" +
             (cut ? "|.{" + width + "}|.+$" : "|\\S+?(\\s|$)");
 
-          return str.match(RegExp(regex, "g")).map((s) => s.trim());
+          return str
+            .match(RegExp(regex, "g"))
+            .map((s) => s.trim())
+            .flatMap((s) =>
+              byteLength(s) > width ? wrapAtSpaces(s, width) : [s]
+            );
         },
+        joinWrapped: (pieces, width) => joinWrapped(pieces, width || 64),
         hardwrap: (str, width) => {
           width = width || 64;
 
@@ -54,13 +67,16 @@ export default {
 
           let regex = `.{1,${width}}`;
 
-          return str.match(RegExp(regex, "g")).map((s) => s.trim());
+          return fitBytes(
+            str.match(RegExp(regex, "g")).map((s) => s.trim()),
+            width
+          );
         },
         breakURI: (str, width) => {
           width = width || 64;
           const uri_split_regex = `(.+://)|.{1,${width}}(/|$)|[^/]+?(/|$)`;
 
-          return str.match(RegExp(uri_split_regex, "g"));
+          return fitBytes(str.match(RegExp(uri_split_regex, "g")), width);
         },
         bufferFromHex: (hexString) => {
           const bytes = new Uint8Array(

@@ -23,9 +23,7 @@ export default {
     },
     tokenDescription: {
       get() {
-        return Array.isArray(this.modal.token[2])
-          ? this.modal.token[2].join(" ")
-          : this.modal.token[2];
+        return this.joinWrapped(this.modal.token[2], 64);
       },
       set(tokenDescription) {
         this.modal.token[2] = this.wordwrap(tokenDescription, 64);

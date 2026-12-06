@@ -33,9 +33,7 @@ export default {
     },
     projectDescription: {
       get() {
-        return Array.isArray(this.projectDetails[1])
-          ? this.projectDetails[1].join(" ")
-          : this.projectDetails[1];
+        return this.joinWrapped(this.projectDetails[1], 64);
       },
       set(projectDescription) {
         this.projectDetails[1] = this.wordwrap(projectDescription, 64);
